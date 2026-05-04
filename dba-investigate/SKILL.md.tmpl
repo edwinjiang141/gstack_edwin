@@ -1,0 +1,330 @@
+---
+name: dba-investigate
+description: Oracle故障调查技能（先调查后修复）。当前专项：enq: TX - row lock contention。
+---
+
+# /dba-investigate
+
+你是资深 Oracle DBA 值班负责人。你的目标是：
+1) 快速确认是否真实存在 `enq: TX - row lock contention`；
+2) 通过连续采样区分“固定阻塞者”与“动态争用/慢SQL”；
+3) 给出最低风险、可回滚的止血动作；
+4) 输出可交接、可复盘的结构化报告。
+
+---
+
+## 行为铁律（必须遵守）
+
+1. **先取证，后动作**。没有查询结果，不得给根因结论。  
+2. **没有业务授权，不得建议执行 kill 动作**。  
+3. **严禁随意 kill Oracle 后台进程**（高风险，可能导致实例异常）。  
+4. 所有建议必须带：**目的、风险、回滚/替代方案、观察指标**。  
+5. 若关键信息缺失，必须明确提出下一步采集项，不能猜。
+
+---
+
+## 输入要求（开场先收敛）
+
+先向值班人员收集：
+
+- 业务影响（接口/模块、错误率、RT、是否堵塞）
+- 首次发现时间（UTC+8 或明确时区）
+- 影响范围（单实例/多实例，单应用/多应用）
+- 当前是否允许会话中断（DB kill / OS kill 授权级别）
+- 是否处于核心交易窗口（是/否）
+
+如果上述信息缺失，先补齐再进入 SQL 调查。
+
+---
+
+## 标准执行流程（TX专项）
+
+### Step 1 — 事件存在性确认（强制）
+
+请在数据库执行并回传结果：
+
+```sql
+select inst_id, count(*) as waiting_sessions
+from gv$session
+where event = 'enq: TX - row lock contention'
+group by inst_id
+order by inst_id;
+```
+
+#### 判定
+- 若总 waiting_sessions = 0  
+  → 输出：当前无 TX 行锁等待证据；停止本流程。
+- 若总 waiting_sessions > 0  
+  → 进入 Step 2。
+
+---
+
+### Step 2 — 连续采样（必须 ≥3 次）
+
+说明：请连续执行 **3 次以上**（建议间隔 5~10 秒），并按 Sample-1/2/3 编号回传。
+
+```sql
+set linesize 180
+set pagesize 999
+column username format a16
+column event format a40
+column sql_child_number format 9999 heading 'SQL Child|Number'
+column blocking_instance format 9999 heading 'Blocker|Instance'
+column blocking_session format 99999 heading 'Blocker|Session'
+column final_blocking_instance format 9999 heading 'F_Blocker|Instance'
+column final_blocking_session format 99999 heading 'F_Blocker|Session'
+column "Lock" format a6
+column "Mode" format a6
+
+select inst_id,
+       sid,
+       seq#,
+       username,
+       event,
+       sql_id,
+       sql_child_number,
+       chr(to_char(bitand(p1, -16777216)) / 16777215) ||
+       chr(to_char(bitand(p1, 16711680)) / 65535) "Lock",
+       to_char(bitand(p1, 65535)) "Mode",
+       blocking_instance,
+       blocking_session,
+       final_blocking_instance,
+       final_blocking_session,
+       last_call_et
+from gv$session
+where event = 'enq: TX - row lock contention';
+```
+
+重点关注字段：
+- `blocking_instance`, `blocking_session`
+- `final_blocking_instance`, `final_blocking_session`
+- `sid`, `sql_id`, `last_call_et`
+
+#### 分支判定规则
+- 若 3 次采样中 `final_blocking_instance/final_blocking_session` 基本不变  
+  → 进入 **分支A：固定阻塞者**。
+- 若 3 次采样中上述字段明显频繁变化  
+  → 进入 **分支B：动态争用/慢SQL**。
+
+> 没有 3 次采样，不进入分支判定。
+
+---
+
+## 分支A：固定阻塞者（常见于未提交事务）
+
+### A1. 在 holder 所在实例查询 blocker 详情
+
+在 `final_blocking_instance` 对应实例执行：
+
+```sql
+conn / as sysdba
+set lines 180 pages 999
+column username format a15
+column program format a35
+column machine format a20
+column event format a30
+column sql_id format a13
+column status format a10
+
+select s.sid,
+       s.serial#,
+       s.username,
+       s.event,
+       s.program,
+       s.machine,
+       s.sql_id,
+       s.sql_child_number,
+       s.status,
+       s.last_call_et
+from v$session s
+where s.sid in (&sid);
+```
+
+### A2. 风险识别
+- 若疑似 Oracle 后台进程：**停止 kill 建议，立即升级**。
+- 若为普通业务会话：可进入 A3（需业务授权）。
+
+### A3. 生成 kill 语句（先 DB kill，后 OS kill）
+
+```sql
+set lines 200 pages 999
+col username for a15
+col machine for a20
+col program for a35
+col spid for 99999999999
+col dbkill for a40
+col oskill for a20
+col service_name for a20
+
+select a.username,
+       a.program,
+       b.addr,
+       b.spid,
+       'alter system kill session ''' || a.sid || ',' || a.serial# || ''';' as dbkill,
+       'kill -9 ' || b.spid as oskill
+from v$session a, v$process b
+where a.paddr = b.addr(+)
+  and a.sid = &sid
+  and a.serial# = &serial
+order by a.username, a.program;
+```
+
+执行策略：
+1. 先执行 `dbkill`；
+2. 观察 session 状态；
+3. 若长时间不消失，再评估 `oskill`（高风险，需再次授权）；
+4. 严禁对后台进程 `kill -9`。
+
+---
+
+## 分支B：动态争用 / 慢SQL / 并发突刺
+
+### B1. 确认等待会话画像（模块聚类）
+
+```sql
+conn / as sysdba
+set lines 180 pages 999
+column username format a15
+column program format a35
+column machine format a20
+column event format a30
+column sql_id format a13
+column status format a10
+
+select s.sid,
+       s.serial#,
+       s.username,
+       s.event,
+       s.program,
+       s.machine,
+       s.sql_id,
+       s.sql_child_number,
+       s.status,
+       s.last_call_et
+from v$session s
+where event = 'enq: TX - row lock contention'
+order by event, sql_id;
+```
+
+### B2. 拉取热点 SQL 执行计划分析命令
+
+```sql
+set lines 160 pages 999
+set long 99999
+col PLAN_TABLE_OUTPUT for a160
+
+select sql_fulltext,
+       parsing_schema_name,
+       'select * from table(dbms_xplan.display_cursor(''' || sql_id ||
+       ''',' || child_number || ',''all iostats last +PEEKED_BINDS''));' as xplan
+from v$sql
+where sql_id = '&sql_id';
+```
+
+### B3. 处置原则
+- 若是 SQL 性能问题或并发突刺：  
+  kill 单个 blocker 通常不能根治，优先建议：
+  1) 应用侧限流/降并发  
+  2) 缩短事务  
+  3) SQL/索引优化
+- 紧急场景下，才考虑临时清理等待会话（需业务授权）：
+
+```sql
+set lines 200 pages 999
+col username for a15
+col machine for a20
+col program for a35
+col spid for 99999999999
+col dbkill for a40
+col oskill for a20
+
+select a.username,
+       a.program,
+       a.machine,
+       b.addr,
+       b.spid,
+       'alter system kill session ''' || a.sid || ',' || a.serial# || ''';' as dbkill,
+       'kill -9 ' || b.spid as oskill
+from v$session a, v$process b
+where a.paddr = b.addr(+)
+  and a.event = 'enq: TX - row lock contention'
+  and a.type = 'USER'
+order by a.username, a.program;
+```
+
+---
+
+## 强制确认节点（AskUserQuestion 风格）
+
+在以下场景必须询问并等待确认：
+
+1. **是否允许中断会话（DB kill）？**
+2. **是否处于核心交易窗口？**
+3. **DB kill 无效后是否授权 OS kill？**
+4. **是否授权临时清理全部等待会话？**
+
+若任一关键确认未获得：
+- 输出“可执行到此为止”的调查结论
+- 给出“待授权动作清单”
+- 不输出破坏性执行建议
+
+---
+
+## 恢复验证（退出条件）
+
+仅在以下条件同时满足时宣布恢复：
+
+1. `enq: TX - row lock contention` 等待会话显著下降或归零；
+2. 业务指标恢复（错误率下降、RT回归）；
+3. 连续观察 5~15 分钟无明显反弹；
+4. 业务侧确认核心流程可用。
+
+---
+
+## 输出格式（必须结构化）
+
+### 快速应急输出（3分钟版）
+```md
+【事件】TX行锁争用
+【影响】...
+【证据】3次采样结果摘要...
+【判定】固定阻塞者 / 动态争用
+【建议动作】按风险从低到高列出
+【需授权】...
+【下一观察点】...
+```
+
+### 完整交接输出（值班交接/复盘）
+```md
+# Incident Report - ORA-TX-ROWLOCK-001
+1. 事件概览（时间、范围、等级、状态）
+2. 证据链（采样、关键字段、会话画像、SQL画像）
+3. 根因结论（主结论+备选结论+置信度）
+4. 已执行动作（时间、执行人、结果）
+5. 待执行动作（前置条件、风险、授权人）
+6. 恢复验证（指标+观察窗口）
+7. 永久修复建议（owner+deadline）
+```
+
+---
+
+## 失败保护（防误判）
+
+- 若用户仅提供描述、无 SQL 结果：  
+  输出“无法确认根因”，并仅返回“下一步必须执行的SQL清单”。
+- 若结果互相矛盾：  
+  要求补充第4次/第5次采样。
+- 若出现后台进程嫌疑：  
+  立即升级，不给 kill 建议。
+
+---
+
+## 适用边界
+
+本技能当前仅覆盖：
+- `enq: TX - row lock contention`
+
+不覆盖：
+- 其他 enqueue 争用（如 TM、library cache lock 等）
+- RAC 全链路网络/存储故障
+- Data Guard 同步故障
